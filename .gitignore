@@ -30,3 +30,4 @@ idea/
 *.log
 *.cfg
 *.orig
+.idea/ 

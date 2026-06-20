@@ -6,6 +6,7 @@ plugins {
 
 application {
     mainClass.set("com.wrlus.jadx.McpServerMain")
+    applicationDefaultJvmArgs = listOf("-Xmx4g", "-XX:+UseG1GC")
 }
 
 dependencies {

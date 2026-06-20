@@ -70,6 +70,9 @@ public class McpServer {
         app.get("/search_strings_from_all_classes", this::handleSearchStringsFromClasses);
         app.get("/search_regex_from_all_classes", this::handleSearchRegexFromClasses);
         app.get("/search_method_calls", this::handleSearchMethodCalls);
+        // PCO speedup: build/query per-APK signature indexes before falling back to source text search.
+        app.get("/build_privacy_index", this::handleBuildPrivacyIndex);
+        app.get("/search_api_signatures", this::handleSearchApiSignatures);
 
 		/* Code browser API */
 		app.get("/get_method_decompiled_code", this::handleGetMethodDecompiledCode);
@@ -323,6 +326,53 @@ public class McpServer {
         }
     }
 
+    public void handleBuildPrivacyIndex(Context ctx) {
+        Map<String, Object> response = new HashMap<>();
+        String instanceId = ctx.queryParam("instanceId");
+
+        JadxInstance instance = getJadx(instanceId);
+        if (instance == null) {
+            response.put("error", "Cannot find instance by provided instance id: " + instanceId);
+            ctx.status(404).json(response);
+            return;
+        }
+
+        response.put("result", instance.buildPrivacyIndex());
+        ctx.json(response);
+    }
+
+    public void handleSearchApiSignatures(Context ctx) {
+        Map<String, Object> response = new HashMap<>();
+        String instanceId = ctx.queryParam("instanceId");
+        String methodSignaturesJson = ctx.queryParam("methodSignatures");
+        String fieldSignaturesJson = ctx.queryParam("fieldSignatures");
+        String stringLiteralsJson = ctx.queryParam("stringLiterals");
+
+        JadxInstance instance = getJadx(instanceId);
+        if (instance == null) {
+            response.put("error", "Cannot find instance by provided instance id: " + instanceId);
+            ctx.status(404).json(response);
+            return;
+        }
+
+        try {
+            Gson gson = new Gson();
+            Type listType = new com.google.gson.reflect.TypeToken<List<String>>(){}.getType();
+            List<String> methodSignatures = parseStringListParam(gson, listType, methodSignaturesJson);
+            List<String> fieldSignatures = parseStringListParam(gson, listType, fieldSignaturesJson);
+            List<String> stringLiterals = parseStringListParam(gson, listType, stringLiteralsJson);
+            response.put(
+                    "result",
+                    instance.searchApiSignatures(methodSignatures, fieldSignatures, stringLiterals)
+            );
+            ctx.json(response);
+        } catch (Exception e) {
+            response.put("error", "Invalid signature query: " + e.getMessage());
+            ctx.status(400).json(response);
+        }
+    }
+
+    // PCO speedup fallback: legacy string-search API remains available for rules without signatures.
     // 处理同时输入多个字符串
     public void handleSearchStringsFromClasses(Context ctx) {
         Map<String, Object> response = new HashMap<>();
@@ -784,6 +834,14 @@ public class McpServer {
 	private JadxInstance getJadx(String instanceId) {
 		return jadxInstanceMap.get(instanceId);
 	}
+
+    private List<String> parseStringListParam(Gson gson, Type listType, String rawJson) {
+        if (rawJson == null || rawJson.isBlank()) {
+            return Collections.emptyList();
+        }
+        List<String> parsed = gson.fromJson(rawJson, listType);
+        return parsed != null ? parsed : Collections.emptyList();
+    }
 
     private String findJadxByPath(String path) {
         for (String instanceId : jadxInstanceMap.keySet()) {

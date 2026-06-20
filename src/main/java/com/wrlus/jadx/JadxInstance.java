@@ -4,7 +4,10 @@ import com.wrlus.jadx.aidl.AidlClass;
 import com.wrlus.jadx.aidl.ClassSearch;
 import jadx.api.*;
 import jadx.core.dex.instructions.args.ArgType;
+import jadx.core.dex.instructions.ConstStringNode;
+import jadx.core.dex.instructions.IndexInsnNode;
 import jadx.core.dex.instructions.InvokeNode;
+import jadx.core.dex.instructions.InsnType;
 import jadx.core.dex.nodes.InsnNode;
 import jadx.core.dex.nodes.MethodNode;
 import jadx.core.utils.android.AndroidManifestParser;
@@ -23,6 +26,12 @@ public class JadxInstance {
 	private JadxDecompiler decompiler;
     private final String filePath;
     private final Map<String, AidlClass> aidlCacheMap = new ConcurrentHashMap<>();
+    // PCO speedup: cache a per-APK privacy index from dex instructions, avoiding full source decompilation.
+    private volatile boolean privacyIndexBuilt = false;
+    private final Map<String, Set<String>> methodCallIndex = new ConcurrentHashMap<>();
+    private final Map<String, Set<String>> fieldRefIndex = new ConcurrentHashMap<>();
+    private final Map<String, Set<String>> stringLiteralIndex = new ConcurrentHashMap<>();
+    private final Map<String, List<String>> callerCache = new ConcurrentHashMap<>();
 
     public JadxInstance(String path) {
         this.filePath = path;
@@ -30,6 +39,7 @@ public class JadxInstance {
 
 	public void load() {
 		if (isLoaded()) close();
+        clearPrivacyIndex();
 
 		File file = new File(filePath);
 		if (!file.exists()) {
@@ -48,6 +58,7 @@ public class JadxInstance {
 
 	public void loadDir() {
 		if (isLoaded()) close();
+        clearPrivacyIndex();
 
 		File dir = new File(filePath);
 		if (!dir.exists()) {
@@ -98,8 +109,85 @@ public class JadxInstance {
 
         JavaMethod method = findJavaMethod(className, methodName);
 
-		return method != null ? method.getCodeStr() : null;
+        return method != null ? method.getCodeStr() : null;
 	}
+
+    public synchronized Map<String, Object> buildPrivacyIndex() {
+        Map<String, Object> stats = new LinkedHashMap<>();
+        if (!isLoaded()) {
+            stats.put("built", false);
+            stats.put("error", "JADX instance is not loaded.");
+            return stats;
+        }
+        if (privacyIndexBuilt) {
+            stats.put("built", true);
+            stats.put("cached", true);
+            stats.put("methodCallKeys", methodCallIndex.size());
+            stats.put("fieldRefKeys", fieldRefIndex.size());
+            stats.put("stringLiteralKeys", stringLiteralIndex.size());
+            return stats;
+        }
+
+        methodCallIndex.clear();
+        fieldRefIndex.clear();
+        stringLiteralIndex.clear();
+        callerCache.clear();
+
+        int classes = 0;
+        int methods = 0;
+        for (JavaClass cls : decompiler.getClassesWithInners()) {
+            classes += 1;
+            for (JavaMethod method : Optional.ofNullable(cls.getMethods()).orElseGet(Collections::emptyList)) {
+                String methodSig = method.toString();
+                methods += 1;
+                indexMethodInstructions(methodSig, method);
+            }
+        }
+
+        privacyIndexBuilt = true;
+        stats.put("built", true);
+        stats.put("cached", false);
+        stats.put("classes", classes);
+        stats.put("methods", methods);
+        stats.put("methodCallKeys", methodCallIndex.size());
+        stats.put("fieldRefKeys", fieldRefIndex.size());
+        stats.put("stringLiteralKeys", stringLiteralIndex.size());
+        return stats;
+    }
+
+    public Map<String, List<String>> searchApiSignatures(
+            List<String> methodSignatures,
+            List<String> fieldSignatures,
+            List<String> stringLiterals
+    ) {
+        Map<String, Set<String>> hits = new LinkedHashMap<>();
+        Map<String, String> methodTargets = buildNormalizedTargetMap(methodSignatures, true);
+        Map<String, String> fieldTargets = buildNormalizedTargetMap(fieldSignatures, false);
+        Set<String> literalTargets = new LinkedHashSet<>(normalizeQueryList(stringLiterals));
+
+        if (methodTargets.isEmpty() && fieldTargets.isEmpty() && literalTargets.isEmpty()) {
+            return Collections.emptyMap();
+        }
+
+        for (JavaClass cls : decompiler.getClassesWithInners()) {
+            for (JavaMethod method : Optional.ofNullable(cls.getMethods()).orElseGet(Collections::emptyList)) {
+                searchMethodInstructions(
+                        method.toString(),
+                        method,
+                        methodTargets,
+                        fieldTargets,
+                        literalTargets,
+                        hits
+                );
+            }
+        }
+
+        Map<String, List<String>> result = new LinkedHashMap<>();
+        for (Map.Entry<String, Set<String>> entry : hits.entrySet()) {
+            result.put(entry.getKey(), new ArrayList<>(entry.getValue()));
+        }
+        return result;
+    }
 
     public String getClassDecompiledCode(String className) {
         if (!isLoaded()) return null;
@@ -173,14 +261,23 @@ public class JadxInstance {
     public List<String> getMethodCallers(String className, String methodName) {
         if (!isLoaded()) return null;
 
+        String cacheKey = methodName == null ? "" : methodName;
+        if (!cacheKey.isBlank() && callerCache.containsKey(cacheKey)) {
+            return callerCache.get(cacheKey);
+        }
+
         JavaMethod method = findJavaMethod(className, methodName);
 
         if (method != null) {
-            return Optional.ofNullable(method.getUseIn())
+            List<String> callers = Optional.ofNullable(method.getUseIn())
                     .orElseGet(Collections::emptyList)
                     .stream()
                     .map(JavaNode::toString)
                     .collect(Collectors.toList());
+            if (!cacheKey.isBlank()) {
+                callerCache.put(cacheKey, callers);
+            }
+            return callers;
         }
 
         return null;
@@ -452,6 +549,258 @@ public class JadxInstance {
         return finalResults;
     }
 
+    private void indexMethodInstructions(String callerMethodSig, JavaMethod javaMethod) {
+        MethodNode mthNode = javaMethod.getMethodNode();
+        if (mthNode == null) {
+            return;
+        }
+        try {
+            if (mthNode.getInstructions() == null) {
+                mthNode.load();
+            }
+        } catch (Throwable e) {
+            logger.warn("Failed to load instructions for privacy index: {}", callerMethodSig, e);
+            return;
+        }
+        InsnNode[] instructions = mthNode.getInstructions();
+        if (instructions == null) {
+            return;
+        }
+        for (InsnNode insn : instructions) {
+            if (insn instanceof InvokeNode invoke) {
+                for (String key : buildInvokeTargetKeys(invoke)) {
+                    methodCallIndex
+                            .computeIfAbsent(key, ignored -> ConcurrentHashMap.newKeySet())
+                            .add(callerMethodSig);
+                }
+                continue;
+            }
+            if (insn instanceof ConstStringNode constStringNode) {
+                String literal = safeTrim(constStringNode.getString());
+                if (!literal.isBlank()) {
+                    stringLiteralIndex
+                            .computeIfAbsent(literal, ignored -> ConcurrentHashMap.newKeySet())
+                            .add(callerMethodSig);
+                }
+                continue;
+            }
+            if (insn instanceof IndexInsnNode indexInsnNode && isFieldInsn(insn.getType())) {
+                String fieldSig = normalizeFieldQuery(safeTrim(indexInsnNode.getIndex()));
+                if (!fieldSig.isBlank()) {
+                    fieldRefIndex
+                            .computeIfAbsent(fieldSig, ignored -> ConcurrentHashMap.newKeySet())
+                            .add(callerMethodSig);
+                }
+            }
+        }
+    }
+
+    private void searchMethodInstructions(
+            String callerMethodSig,
+            JavaMethod javaMethod,
+            Map<String, String> methodTargets,
+            Map<String, String> fieldTargets,
+            Set<String> literalTargets,
+            Map<String, Set<String>> hits
+    ) {
+        MethodNode mthNode = javaMethod.getMethodNode();
+        if (mthNode == null) {
+            return;
+        }
+        try {
+            if (mthNode.getInstructions() == null) {
+                mthNode.load();
+            }
+        } catch (Throwable e) {
+            logger.warn("Failed to load instructions for signature search: {}", callerMethodSig, e);
+            return;
+        }
+        InsnNode[] instructions = mthNode.getInstructions();
+        if (instructions == null) {
+            return;
+        }
+        for (InsnNode insn : instructions) {
+            if (insn instanceof InvokeNode invoke) {
+                for (String key : buildInvokeTargetKeys(invoke)) {
+                    String original = methodTargets.get(key);
+                    if (original != null) {
+                        hits.computeIfAbsent(callerMethodSig, ignored -> new LinkedHashSet<>()).add(original);
+                    }
+                }
+                continue;
+            }
+            if (insn instanceof ConstStringNode constStringNode) {
+                String literal = safeTrim(constStringNode.getString());
+                if (literalTargets.contains(literal)) {
+                    hits.computeIfAbsent(callerMethodSig, ignored -> new LinkedHashSet<>()).add(literal);
+                }
+                continue;
+            }
+            if (insn instanceof IndexInsnNode indexInsnNode && isFieldInsn(insn.getType())) {
+                String fieldSig = normalizeFieldQuery(safeTrim(indexInsnNode.getIndex()));
+                String original = findFieldTarget(fieldTargets, fieldSig);
+                if (original != null) {
+                    hits.computeIfAbsent(callerMethodSig, ignored -> new LinkedHashSet<>()).add(original);
+                }
+            }
+        }
+    }
+
+    private Map<String, String> buildNormalizedTargetMap(List<String> rawItems, boolean methodTarget) {
+        Map<String, String> targets = new LinkedHashMap<>();
+        for (String raw : normalizeQueryList(rawItems)) {
+            String key = methodTarget ? normalizeMethodQuery(raw) : normalizeFieldQuery(raw);
+            if (!key.isBlank()) {
+                targets.put(key, raw);
+            }
+        }
+        return targets;
+    }
+
+    private String findFieldTarget(Map<String, String> fieldTargets, String indexedField) {
+        if (indexedField.isBlank()) {
+            return null;
+        }
+        String direct = fieldTargets.get(indexedField);
+        if (direct != null) {
+            return direct;
+        }
+        for (Map.Entry<String, String> target : fieldTargets.entrySet()) {
+            if (fieldKeyMatches(indexedField, target.getKey())) {
+                return target.getValue();
+            }
+        }
+        return null;
+    }
+
+    private Set<String> buildInvokeTargetKeys(InvokeNode invoke) {
+        Set<String> keys = new LinkedHashSet<>();
+        if (invoke.getCallMth() == null) {
+            return keys;
+        }
+        String methodName = safeTrim(invoke.getCallMth().getName());
+        String methodInfo = safeTrim(invoke.getCallMth().toString());
+        if (!methodInfo.isBlank()) {
+            keys.add(normalizeMethodQuery(methodInfo));
+        }
+        if (invoke.getCallMth().getDeclClass() != null && !methodName.isBlank()) {
+            String declType = safeTrim(invoke.getCallMth().getDeclClass().toString());
+            String declFullName = safeTrim(invoke.getCallMth().getDeclClass().getFullName());
+            if (!declType.isBlank()) {
+                keys.add(normalizeMethodQuery(declType + "." + methodName));
+            }
+            if (!declFullName.isBlank()) {
+                keys.add(normalizeMethodQuery(declFullName + "." + methodName));
+            }
+        }
+        keys.removeIf(String::isBlank);
+        return keys;
+    }
+
+    private boolean isFieldInsn(InsnType type) {
+        return type == InsnType.IGET || type == InsnType.IPUT || type == InsnType.SGET || type == InsnType.SPUT;
+    }
+
+    private Set<String> lookupFieldRefs(String raw) {
+        String normalized = normalizeFieldQuery(raw);
+        if (normalized.isBlank()) {
+            return Collections.emptySet();
+        }
+        Set<String> cached = fieldRefIndex.get(normalized);
+        if (cached != null) {
+            return cached;
+        }
+        Set<String> callers = new LinkedHashSet<>();
+        for (Map.Entry<String, Set<String>> entry : fieldRefIndex.entrySet()) {
+            if (fieldKeyMatches(entry.getKey(), normalized)) {
+                callers.addAll(entry.getValue());
+            }
+        }
+        if (!callers.isEmpty()) {
+            return callers;
+        }
+        return Collections.emptySet();
+    }
+
+    private Set<String> lookupStringLiteral(String raw) {
+        String literal = safeTrim(raw);
+        if (literal.isBlank()) {
+            return Collections.emptySet();
+        }
+        Set<String> cached = stringLiteralIndex.get(literal);
+        if (cached != null) {
+            return cached;
+        }
+        return Collections.emptySet();
+    }
+
+    private List<String> normalizeQueryList(List<String> rawItems) {
+        if (rawItems == null) {
+            return Collections.emptyList();
+        }
+        return rawItems.stream()
+                .filter(Objects::nonNull)
+                .map(String::trim)
+                .filter(s -> !s.isBlank())
+                .distinct()
+                .collect(Collectors.toList());
+    }
+
+    private String normalizeMethodQuery(String raw) {
+        String s = safeTrim(raw);
+        if (s.isBlank()) {
+            return "";
+        }
+        if (SignatureConverter.isJVMSignature(s)) {
+            String converted = SignatureConverter.toJavaMethodSignature(s);
+            if (converted != null) {
+                s = converted;
+            }
+        }
+        int returnIdx = s.indexOf(':');
+        if (returnIdx >= 0) {
+            s = s.substring(0, returnIdx);
+        }
+        int paramsIdx = s.indexOf('(');
+        if (paramsIdx >= 0) {
+            s = s.substring(0, paramsIdx);
+        }
+        return s.replace(" ", "").trim();
+    }
+
+    private String normalizeFieldQuery(String raw) {
+        String s = safeTrim(raw);
+        int typeIdx = s.indexOf(':');
+        if (typeIdx >= 0) {
+            s = s.substring(0, typeIdx);
+        }
+        return s.replace(" ", "").trim();
+    }
+
+    private boolean fieldKeyMatches(String indexedKey, String queryKey) {
+        if (indexedKey.equals(queryKey)) {
+            return true;
+        }
+        int lastDot = queryKey.lastIndexOf('.');
+        if (lastDot <= 0 || lastDot >= queryKey.length() - 1) {
+            return false;
+        }
+        String fieldName = queryKey.substring(lastDot + 1);
+        return indexedKey.endsWith("." + fieldName) || indexedKey.equals(fieldName);
+    }
+
+    private String safeTrim(Object value) {
+        return value == null ? "" : value.toString().trim();
+    }
+
+    private void clearPrivacyIndex() {
+        privacyIndexBuilt = false;
+        methodCallIndex.clear();
+        fieldRefIndex.clear();
+        stringLiteralIndex.clear();
+        callerCache.clear();
+    }
+
     private AidlClass findAidlClass(String aidlClassName) {
         AidlClass cachedAidl = aidlCacheMap.get(aidlClassName);
         if (cachedAidl != null) {
@@ -539,6 +888,7 @@ public class JadxInstance {
     }
 
 	public void close() {
+        clearPrivacyIndex();
 		decompiler.close();
 		decompiler = null;
 	}
